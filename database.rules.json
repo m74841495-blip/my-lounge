@@ -1,0 +1,81 @@
+{
+  "rules": {
+    "admins": {
+      ".read": false,
+      ".write": false
+    },
+    "rate": {
+      "$uid": {
+        ".read": false,
+        "room": {
+          ".write": "auth != null && auth.uid === $uid",
+          ".validate": "newData.val() === now && (!data.exists() || now - data.val() >= 60000)"
+        },
+        "msg": {
+          ".write": "auth != null && auth.uid === $uid",
+          ".validate": "newData.val() === now && (!data.exists() || now - data.val() >= 1000)"
+        },
+        "fb": {
+          ".write": "auth != null && auth.uid === $uid",
+          ".validate": "newData.val() === now && (!data.exists() || now - data.val() >= 60000)"
+        },
+        "$other": { ".validate": false }
+      }
+    },
+    "room_list": {
+      ".read": true,
+      "$roomId": {
+        ".write": "auth != null && ((!data.exists() && newData.exists() && newData.parent().parent().child('rate').child(auth.uid).child('room').val() === now) || root.child('admins').child(auth.uid).val() === true)",
+        ".validate": "$roomId.matches(/^[A-Za-z0-9_-]{1,64}$/) && $roomId !== 'general' && newData.hasChildren(['name', 'genre', 'color', 'time'])",
+        "name":  { ".validate": "newData.isString() && newData.val().length > 0 && newData.val().length <= 24" },
+        "desc":  { ".validate": "newData.isString() && newData.val().length <= 60" },
+        "genre": { ".validate": "newData.isString() && newData.val().matches(/^(chat|game|anime|music|hobby|nariki|other)$/)" },
+        "color": { ".validate": "newData.isString() && newData.val().matches(/^#[0-9a-fA-F]{6}$/)" },
+        "time":  { ".validate": "newData.isNumber() && (newData.val() === now || newData.val() === data.val())" },
+        "$other": { ".validate": false }
+      }
+    },
+    "rooms": {
+      "$roomId": {
+        ".write": "auth != null && root.child('admins').child(auth.uid).val() === true",
+        "presence": {
+          ".read": "auth != null",
+          "$uid": {
+            "$connId": {
+              ".write": "auth != null && auth.uid === $uid && (!newData.exists() || $roomId === 'general' || root.child('room_list').child($roomId).exists())",
+              ".validate": "$connId.matches(/^[A-Za-z0-9_-]{1,40}$/) && newData.hasChildren(['name', 'icon', 'time'])",
+              "name": { ".validate": "newData.isString() && newData.val().length > 0 && newData.val().length <= 16" },
+              "icon": { ".validate": "newData.isString() && newData.val().length > 0 && newData.val().length <= 8" },
+              "time": { ".validate": "newData.val() === now" },
+              "$other": { ".validate": false }
+            }
+          }
+        },
+        "messages": {
+          ".read": "auth != null",
+          "$msgId": {
+            ".write": "auth != null && !data.exists() && newData.exists() && ($roomId === 'general' || root.child('room_list').child($roomId).exists()) && newData.parent().parent().parent().parent().child('rate').child(auth.uid).child('msg').val() === now",
+            ".validate": "newData.hasChildren(['uid', 'name', 'icon', 'text', 'time'])",
+            "uid":  { ".validate": "newData.val() === auth.uid" },
+            "name": { ".validate": "newData.isString() && newData.val().length > 0 && newData.val().length <= 16" },
+            "icon": { ".validate": "newData.isString() && newData.val().length > 0 && newData.val().length <= 8" },
+            "text": { ".validate": "newData.isString() && newData.val().length > 0 && newData.val().length <= 10000" },
+            "time": { ".validate": "newData.val() === now" },
+            "$other": { ".validate": false }
+          }
+        }
+      }
+    },
+    "feedback": {
+      ".read": "auth != null && root.child('admins').child(auth.uid).val() === true",
+      "$id": {
+        ".write": "auth != null && ((!data.exists() && newData.exists() && newData.parent().parent().child('rate').child(auth.uid).child('fb').val() === now) || root.child('admins').child(auth.uid).val() === true)",
+        ".validate": "newData.hasChildren(['uid', 'text', 'time'])",
+        "uid":  { ".validate": "newData.val() === auth.uid" },
+        "text": { ".validate": "newData.isString() && newData.val().length > 0 && newData.val().length <= 500" },
+        "time": { ".validate": "newData.val() === now" },
+        "$other": { ".validate": false }
+      }
+    }
+  }
+}

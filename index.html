@@ -126,6 +126,9 @@ footer .inner { max-width:1040px; margin:0 auto; padding:0 24px; display:flex; j
 .char-count.zero { color:#e74c3c; }
 .footer-link { background:none; border:none; color: var(--muted); font-size:.78rem; text-decoration: underline; }
 .footer-link:hover { color: var(--accent); }
+.btn:disabled { opacity:.5; cursor:default; }
+.load-error { background:#fdecea; color:#b3261e; border:1px solid #f5c2bd; border-radius:12px; padding:12px 16px; font-size:.88rem; margin-bottom:24px; }
+:root[data-theme="dark"] .load-error { background:rgba(231,76,60,.15); color:#ff9b8f; border-color:rgba(231,76,60,.35); }
 @media (max-width: 640px) { nav ul { gap:14px; } .icon-grid { grid-template-columns: repeat(6,1fr); } }
 </style>
 </head>
@@ -156,6 +159,7 @@ footer .inner { max-width:1040px; margin:0 auto; padding:0 24px; display:flex; j
   <div class="wrap">
     <div class="section-head"><h2>ルーム一覧</h2><span>ROOMS</span></div>
 
+    <div id="loadError" class="load-error" hidden></div>
     <div id="roomsContainer"></div>
 
     <div class="guide-block" id="guide">
@@ -176,7 +180,7 @@ footer .inner { max-width:1040px; margin:0 auto; padding:0 24px; display:flex; j
     <span>© Lounge</span>
     <span>AI-assisted development</span>
     <span>Powered by Firebase</span>
-        <button class="footer-link" id="openFeedbackBtn">ご意見箱</button>
+    <button class="footer-link" id="openFeedbackBtn">ご意見箱</button>
   </div>
 </footer>
 
@@ -224,7 +228,7 @@ footer .inner { max-width:1040px; margin:0 auto; padding:0 24px; display:flex; j
   </div>
 </div>
 <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js"></script>
-<script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-auth-compat.js"></script> <!-- これを追加 -->
+<script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-auth-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-database-compat.js"></script>
 <script>
 /* ===== Firebase設定 ===== */
@@ -239,8 +243,13 @@ const firebaseConfig = {
 };
 firebase.initializeApp(firebaseConfig);
 const db = firebase.database();
+const TS = firebase.database.ServerValue.TIMESTAMP;
 
-
+/* ===== localStorage(Cookieブロック等で使えない環境でも止まらないように) ===== */
+const store = {
+  get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } },
+  set(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
+};
 
 /* ===== テーマ切り替え ===== */
 function applyThemeIcon() {
@@ -252,7 +261,7 @@ document.getElementById('themeToggle').addEventListener('click', () => {
   const current = document.documentElement.getAttribute('data-theme');
   const next = current === 'dark' ? 'light' : 'dark';
   document.documentElement.setAttribute('data-theme', next);
-  localStorage.setItem('lounge_theme', next);
+  store.set('lounge_theme', next);
   applyThemeIcon();
 });
 
@@ -260,6 +269,7 @@ document.getElementById('themeToggle').addEventListener('click', () => {
 const OFFICIAL_ROOM = { id: 'general', name: '総合ラウンジ', desc: '公式の雑談部屋。初めての方はまずここへ。', color: '#3762f0' };
 
 /* ===== ジャンル一覧（ここに追加・削除・編集できる） ===== */
+/* ※ジャンルを増やすときは、データベースルールの genre の正規表現にも追加すること */
 const GENRES = [
   { id: 'chat',   label: '雑談',         color: '#3762f0' },
   { id: 'game',   label: 'ゲーム',       color: '#e67e22' },
@@ -272,6 +282,10 @@ const GENRES = [
 
 const ICONS = ['😺','🐶','🐰','🐼','🦊','🐸','🐻','🐨','🦉','🐙','🐢','🦄','👻','🤖','🌙','⭐'];
 
+const ROOM_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;   // room.html と同じ条件
+const COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+function safeColor(c) { return COLOR_RE.test(c) ? c : '#3762f0'; }
+
 function escapeHTML(str) {
   return String(str == null ? '' : str).replace(/[&<>"']/g, s => ({
     '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'
@@ -279,9 +293,22 @@ function escapeHTML(str) {
 }
 
 let roomList = {};
-let presenceRefs = [];
+let authed = false;
+const presenceSubs = {};   // roomId → { ref, cb } 購読中の在室データ
+const presenceUids = {};   // roomId → 在室しているuidの配列
 const totalCountEl = document.getElementById('totalCount');
 const roomsContainer = document.getElementById('roomsContainer');
+const loadErrorEl = document.getElementById('loadError');
+
+function showError(msg) { loadErrorEl.textContent = msg; loadErrorEl.hidden = false; }
+function hideError() { loadErrorEl.hidden = true; }
+
+/* 形式が正しいルームだけを取り出す(不正なキーや壊れたデータは表示しない) */
+function validRooms() {
+  return Object.keys(roomList)
+    .filter(id => ROOM_ID_RE.test(id) && roomList[id] && typeof roomList[id] === 'object')
+    .map(id => ({ id, ...roomList[id] }));
+}
 
 function getRoomInfo(id) {
   if (id === OFFICIAL_ROOM.id) return OFFICIAL_ROOM;
@@ -289,20 +316,26 @@ function getRoomInfo(id) {
   return r ? { id, ...r } : { id, name: id, color: '#3762f0' };
 }
 
+function countHTML(id) {
+  return `<span class="dot"></span>${(presenceUids[id] || []).length}人`;
+}
+
 function roomCardHTML(r, isOfficial) {
+  if (!ROOM_ID_RE.test(r.id)) return '';   // XSS対策:想定外のキーは描画しない
   return `
-    <div class="room-card" style="--room-color:${r.color || '#3762f0'}" data-room="${r.id}">
+    <div class="room-card" style="--room-color:${safeColor(r.color)}" data-room="${r.id}">
       ${isOfficial ? '<span class="r-badge">公式</span>' : ''}
       <div class="r-name">${escapeHTML(r.name)}</div>
       <div class="r-desc">${escapeHTML(r.desc || '')}</div>
       <div class="r-foot">
-        <span class="r-count" data-count="${r.id}"><span class="dot"></span>0人</span>
+        <span class="r-count" data-count="${r.id}">${countHTML(r.id)}</span>
         <span class="r-enter">入室する</span>
       </div>
     </div>`;
 }
 
 function renderRooms() {
+  const rooms = validRooms();
   let html = `
     <div class="genre-block">
       <div class="genre-head"><span class="genre-dot" style="background:${OFFICIAL_ROOM.color}"></span>公式<span class="official-badge">OFFICIAL</span></div>
@@ -310,16 +343,15 @@ function renderRooms() {
     </div>`;
 
   GENRES.forEach(g => {
-    const rooms = Object.keys(roomList)
-      .map(id => ({ id, ...roomList[id] }))
+    const list = rooms
       .filter(r => r.genre === g.id)
       .sort((a, b) => (b.time || 0) - (a.time || 0));
 
     html += `
       <div class="genre-block">
         <div class="genre-head"><span class="genre-dot" style="background:${g.color}"></span>${g.label}</div>
-        ${rooms.length
-          ? `<div class="room-grid">${rooms.map(r => roomCardHTML(r, false)).join('')}</div>`
+        ${list.length
+          ? `<div class="room-grid">${list.map(r => roomCardHTML(r, false)).join('')}</div>`
           : `<p class="genre-empty">まだルームがありません。最初の1部屋を作ってみませんか？</p>`}
       </div>`;
   });
@@ -340,37 +372,74 @@ function renderRooms() {
   const createBtn = document.getElementById('openCreateBtn');
   if (createBtn) createBtn.addEventListener('click', openCreateModal);
 
-  attachPresenceListeners();
+  syncPresence();
 }
 
-function attachPresenceListeners() {
-  presenceRefs.forEach(({ ref, cb }) => ref.off('value', cb));
-  presenceRefs = [];
+/* ルーム一覧が短時間に何度も変わっても、描画は0.2秒に1回にまとめる */
+let renderTimer = null;
+function scheduleRender() {
+  clearTimeout(renderTimer);
+  renderTimer = setTimeout(renderRooms, 200);
+}
 
-  const allRooms = [OFFICIAL_ROOM, ...Object.keys(roomList).map(id => ({ id, ...roomList[id] }))];
-  const counts = {};
-
-  allRooms.forEach(r => {
-    const ref = db.ref('rooms/' + r.id + '/presence');
-    const cb = snap => {
-      const count = snap.exists() ? Object.keys(snap.val()).length : 0;
-      counts[r.id] = count;
-      const el = roomsContainer.querySelector(`[data-count="${r.id}"]`);
-      if (el) el.innerHTML = `<span class="dot"></span>${count}人`;
-      const total = Object.values(counts).reduce((a, b) => a + b, 0);
-      totalCountEl.textContent = `${total} 人が参加中`;
-    };
-    ref.on('value', cb);
-    presenceRefs.push({ ref, cb });
+function updateCounts() {
+  Object.keys(presenceUids).forEach(id => {
+    const el = roomsContainer.querySelector(`[data-count="${id}"]`);
+    if (el) el.innerHTML = countHTML(id);
   });
+  // 合計は同じ人を1人として数える
+  const all = new Set();
+  Object.values(presenceUids).forEach(list => list.forEach(u => all.add(u)));
+  totalCountEl.textContent = `${all.size} 人が参加中`;
 }
+
+/* 在室データの購読:増えた部屋だけ追加・消えた部屋だけ解除(毎回全部付け直さない) */
+function syncPresence() {
+  if (!authed) return;
+  const wanted = new Set([OFFICIAL_ROOM.id, ...validRooms().map(r => r.id)]);
+  Object.keys(presenceSubs).forEach(id => {
+    if (!wanted.has(id)) {
+      presenceSubs[id].ref.off('value', presenceSubs[id].cb);
+      delete presenceSubs[id];
+      delete presenceUids[id];
+    }
+  });
+  wanted.forEach(id => {
+    if (presenceSubs[id]) return;
+    const ref = db.ref('rooms/' + id + '/presence');
+    const cb = snap => {
+      const v = snap.val();
+      presenceUids[id] = v && typeof v === 'object' ? Object.keys(v) : [];
+      updateCounts();
+    };
+    ref.on('value', cb, err => console.error('presence取得失敗:', id, err));
+    presenceSubs[id] = { ref, cb };
+  });
+  updateCounts();
+}
+
+renderRooms();   // 公式ルームだけ先に表示しておく
+
+db.ref('room_list').on('value', snap => {
+  roomList = snap.val() || {};
+  scheduleRender();
+}, err => {
+  console.error('ルーム一覧の取得失敗:', err);
+  showError('ルーム一覧を読み込めませんでした。ページを再読み込みしてください。');
+});
 
 firebase.auth().onAuthStateChanged(u => {
-  if (!u) { firebase.auth().signInAnonymously().catch(e => console.error(e)); return; }
-  db.ref('room_list').on('value', snap => {
-    roomList = snap.val() || {};
-    renderRooms();
-  }, err => console.error(err));
+  if (!u) {
+    authed = false;
+    firebase.auth().signInAnonymously().catch(e => {
+      console.error('匿名ログイン失敗:', e);
+      showError('サーバーに接続できませんでした。通信環境を確認して、ページを再読み込みしてください。');
+    });
+    return;
+  }
+  authed = true;
+  hideError();
+  syncPresence();
 });
 
 const overlay = document.getElementById('modalOverlay');
@@ -393,13 +462,13 @@ iconGrid.querySelectorAll('.icon-opt').forEach(opt => {
 });
 
 function openModal(roomId, roomDataOverride) {
+  if (!ROOM_ID_RE.test(roomId)) return;
   selectedRoom = roomId;
   const room = roomDataOverride || getRoomInfo(roomId);
   modalRoomName.textContent = room.name;
-  const savedName = localStorage.getItem('chat_name');
-  const savedIcon = localStorage.getItem('chat_icon');
-  nickInput.value = savedName || '';
-  selectedIcon = savedIcon || ICONS[0];
+  const savedIcon = store.get('chat_icon');
+  nickInput.value = store.get('chat_name') || '';
+  selectedIcon = ICONS.includes(savedIcon) ? savedIcon : ICONS[0];
   iconGrid.querySelectorAll('.icon-opt').forEach(o => {
     o.classList.toggle('active', o.dataset.icon === selectedIcon);
   });
@@ -409,27 +478,40 @@ function closeModal() { overlay.classList.remove('show'); }
 modalCancel.addEventListener('click', closeModal);
 overlay.addEventListener('click', e => { if (e.target === overlay) closeModal(); });
 
-modalEnter.addEventListener('click', () => {
+let entering = false;   // 入室ボタンの連打防止
+modalEnter.addEventListener('click', async () => {
+  if (entering) return;
+  entering = true;
+  modalEnter.disabled = true;
   const name = nickInput.value.trim().slice(0, 16) || '名無しさん';
-  
-  // Firebaseの匿名ログインを実行
-  firebase.auth().signInAnonymously()
-    .then(() => {
-      // ログイン成功時に名前とアイコンだけを保存して遷移
-      localStorage.setItem('chat_name', name);
-      localStorage.setItem('chat_icon', selectedIcon);
-      window.location.href = 'room.html?room=' + encodeURIComponent(selectedRoom);
-    })
-    .catch((error) => {
-      console.error("認証エラー:", error);
-      alert('入室に失敗しました。');
-    });
+  try {
+    // ログイン済みならそのまま使う
+    if (!firebase.auth().currentUser) await firebase.auth().signInAnonymously();
+    store.set('chat_name', name);
+    store.set('chat_icon', selectedIcon);
+    window.location.href = 'room.html?room=' + encodeURIComponent(selectedRoom);
+  } catch (error) {
+    console.error('認証エラー:', error);
+    alert('入室に失敗しました。');
+    entering = false;
+    modalEnter.disabled = false;
+  }
+});
+
+/* 「戻る」でロビーに戻ったとき(bfcache)、ボタンが押せないままにならないように */
+window.addEventListener('pageshow', e => {
+  if (e.persisted) {
+    entering = false;
+    modalEnter.disabled = false;
+    closeModal();
+  }
 });
 
 const createOverlay = document.getElementById('createOverlay');
 const roomNameInput = document.getElementById('roomNameInput');
 const roomDescInput = document.getElementById('roomDescInput');
 const roomGenreSelect = document.getElementById('roomGenreSelect');
+const createSubmit = document.getElementById('createSubmit');
 roomGenreSelect.innerHTML = GENRES.map(g => `<option value="${g.id}">${g.label}</option>`).join('');
 
 function openCreateModal() { createOverlay.classList.add('show'); }
@@ -441,23 +523,38 @@ function closeCreateModal() {
 document.getElementById('createCancel').addEventListener('click', closeCreateModal);
 createOverlay.addEventListener('click', e => { if (e.target === createOverlay) closeCreateModal(); });
 
-document.getElementById('createSubmit').addEventListener('click', () => {
+let creating = false;   // 作成ボタンの連打防止
+createSubmit.addEventListener('click', async () => {
+  if (creating) return;
   const name = roomNameInput.value.trim().slice(0, 24);
   const desc = roomDescInput.value.trim().slice(0, 60);
   const genre = roomGenreSelect.value;
   if (!name) { alert('ルーム名を入力してください'); return; }
+  const user = firebase.auth().currentUser;
+  if (!user) { alert('接続中です。少し待ってからもう一度お試しください。'); return; }
 
+  creating = true;
+  createSubmit.disabled = true;
   const genreInfo = GENRES.find(g => g.id === genre) || GENRES[0];
-  const newRef = db.ref('room_list').push();
-  const roomData = { name, desc, genre, color: genreInfo.color, time: firebase.database.ServerValue.TIMESTAMP };
-
-  newRef.set(roomData).then(() => {
+  const key = db.ref('room_list').push().key;
+  const roomData = { name, desc, genre: genreInfo.id, color: genreInfo.color, time: TS };
+  try {
+    // ルーム作成と「最後に作った時刻」を同時に書く(ルール側で1分に1回までに制限)
+    await db.ref().update({
+      ['room_list/' + key]: roomData,
+      ['rate/' + user.uid + '/room']: TS
+    });
     closeCreateModal();
-    openModal(newRef.key, roomData);
-  }).catch(() => {
-    alert('作成に失敗しました。時間をおいて再度お試しください。');
-  });
+    openModal(key, { name, color: genreInfo.color });
+  } catch (err) {
+    console.error('ルーム作成失敗:', err);
+    alert('作成に失敗しました。ルームの作成は1分に1回までです。時間をおいて再度お試しください。');
+  } finally {
+    creating = false;
+    createSubmit.disabled = false;
+  }
 });
+
 /* ===== ご意見箱 ===== */
 const FEEDBACK_MAX = 500;
 const feedbackOverlay = document.getElementById('feedbackOverlay');
@@ -488,15 +585,17 @@ document.getElementById('feedbackCancel').addEventListener('click', closeFeedbac
 feedbackOverlay.addEventListener('click', e => { if (e.target === feedbackOverlay) closeFeedback(); });
 
 feedbackSubmit.addEventListener('click', async () => {
+  if (feedbackSubmit.disabled) return;
   const text = feedbackInput.value.trim();
   if (!text) { alert('ご意見を入力してください'); return; }
   feedbackSubmit.disabled = true;
   try {
     if (!firebase.auth().currentUser) await firebase.auth().signInAnonymously();
-    await db.ref('feedback').push({
-      uid: firebase.auth().currentUser.uid,
-      text: text.slice(0, FEEDBACK_MAX),
-      time: firebase.database.ServerValue.TIMESTAMP
+    const myUid = firebase.auth().currentUser.uid;
+    // ご意見と送信時刻を同時に書く(ルール側で1分に1回までに制限)
+    await db.ref().update({
+      ['feedback/' + db.ref('feedback').push().key]: { uid: myUid, text: text.slice(0, FEEDBACK_MAX), time: TS },
+      ['rate/' + myUid + '/fb']: TS
     });
     feedbackInput.value = '';
     updateFeedbackCount();
@@ -504,7 +603,7 @@ feedbackSubmit.addEventListener('click', async () => {
     alert('ご意見ありがとうございました。');
   } catch (err) {
     console.error('ご意見送信失敗:', err.code, err.message);
-    alert('送信に失敗しました。時間をおいて再度お試しください。');
+    alert('送信に失敗しました。ご意見の送信は1分に1回までです。時間をおいて再度お試しください。');
   } finally {
     feedbackSubmit.disabled = false;
   }
